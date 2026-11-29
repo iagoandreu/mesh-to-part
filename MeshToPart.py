@@ -354,6 +354,11 @@ def stop(context):
                 pass
         _controls[:] = []
         for cid in (CMD_ID, WRAP_CMD_ID):
+            try:
+                import psd_tab
+                psd_tab.unplace(_ui, cid)
+            except Exception:
+                pass
             cmd_def = _ui.commandDefinitions.itemById(cid)
             if cmd_def:
                 cmd_def.deleteMe()
