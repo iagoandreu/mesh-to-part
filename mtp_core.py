@@ -4609,10 +4609,10 @@ DEV_COMMANDS = {
     'fire_primitive': dev_fire_primitive,
 }
 
-# --- PSD toolbar tab (psd_tab.py, shared by the suite) ----------------------------------- #
+# --- PSI toolbar tab (psi_tab.py, shared by the suite) ----------------------------------- #
 
 def place_button(ui, cmd_def, *args, **kw):
     _place_native(ui, cmd_def, *args, **kw)
-    import psd_tab
-    psd_tab.adopt(ui, [(cmd_def.id, 'mesh')])
-    return ['PSD']
+    import psi_tab
+    psi_tab.adopt(ui, [(cmd_def.id, 'mesh')])
+    return ['PSI']
