@@ -92,36 +92,198 @@ class Surface(object):
 # cage
 # --------------------------------------------------------------------------- #
 
-def quad_cage(mesh, quads):
-    """Instant Meshes, about `quads` quads. Its extraction ends in one regular
-    subdivision, so the vertex count asked for is a quarter of that."""
-    import pynanoinstantmeshes as pim
-    V, F = quiet(pim.remesh, np.asarray(mesh.vertices, np.float32),
-                 np.asarray(mesh.faces, np.uint32), max(50, int(quads) // 4),
-                 rosy=4, posy=4, smooth_iter=2, deterministic=True)
-    V = np.asarray(V, float)
-    faces = []
-    for q in np.asarray(F):
-        u = []
-        for i in (int(x) for x in q):
-            if not u or u[-1] != i:
-                u.append(i)
-        if len(u) > 1 and u[0] == u[-1]:
-            u.pop()
-        if len(u) >= 3:
-            faces.append(tuple(u))
-    faces, _ = O.dissolve_doublets(faces)
-    used = np.unique(np.concatenate([np.array(q) for q in faces]))
-    remap = -np.ones(len(V), np.int64)
-    remap[used] = np.arange(len(used))
-    V = V[used]
-    faces = [tuple(int(remap[i]) for i in q) for q in faces]
+def _edge_uses(faces):
     uses = {}
     for q in faces:
         for k in range(len(q)):
             e = (min(q[k], q[k - 1]), max(q[k], q[k - 1]))
             uses[e] = uses.get(e, 0) + 1
-    if any(c != 2 for c in uses.values()):
+    return uses
+
+
+def close_holes(V, faces):
+    """Instant Meshes' extraction leaves a few holes in a closed input (8-70
+    boundary edges on a femur or a hemipelvis, some pinched into figure-eights),
+    and where they fall swings with the last bits of the input coordinates - the
+    same scan can come back closed on one machine and open on another.
+
+    Orient the cage, walk its boundary half-edges backwards (the winding a fill
+    face needs), split a walk wherever it revisits a vertex so every pinched hole
+    falls into simple loops, then close each loop: three or four sides with one
+    face, more with a vertex at the loop centroid and a fan of quads round it
+    (one triangle when the side count is odd). The fit pulls the new vertex onto
+    the surface like any other. A non-manifold edge is left alone: the caller
+    retries with another count. Returns (V, faces, holes closed)."""
+    uses = _edge_uses(faces)
+    if any(c > 2 for c in uses.values()):
+        return V, faces, 0
+    faces = O.orient_faces(faces)
+    out = {}
+    for q in faces:
+        for k in range(len(q)):
+            a, b = q[k - 1], q[k]
+            if uses[(min(a, b), max(a, b))] == 1:
+                out.setdefault(b, []).append(a)
+    loops = []
+    while out:
+        s = next(iter(out))
+        path, pos = [s], {s: 0}
+        cur = s
+        while True:
+            nxt = out[cur].pop()
+            if not out[cur]:
+                del out[cur]
+            if nxt in pos:
+                i = pos[nxt]
+                loops.append(path[i:])
+                for v in path[i + 1:]:
+                    del pos[v]
+                del path[i + 1:]
+                if nxt == s and not out.get(s):
+                    break
+            else:
+                pos[nxt] = len(path)
+                path.append(nxt)
+            cur = nxt
+            if cur not in out:
+                break
+    V = list(V)
+    new = []
+    for L in loops:
+        n = len(L)
+        if n < 3:
+            return np.asarray(V, float), faces, 0
+        if n <= 4:
+            new.append(tuple(L))
+            continue
+        c = len(V)
+        V.append(np.mean([V[i] for i in L], axis=0))
+        for i in range(0, n - 1, 2):
+            new.append((c, L[i], L[i + 1], L[(i + 2) % n]))
+        if n % 2:
+            new.append((c, L[n - 1], L[0]))
+    return np.asarray(V, float), faces + new, len(loops)
+
+
+def _find(par, x):
+    while par[x] != x:
+        par[x] = par[par[x]]
+        x = par[x]
+    return x
+
+
+def split_pinches(V, faces, max_drop=0.01):
+    """Instant Meshes also leaves a few tiny closed pockets - two or three faces
+    folded shut on themselves - hanging off the surface by a single vertex, and
+    closing a pinched hole can make more. Fusion refuses such a cage outright
+    ("invalid argument tsmDescription"). Give each fan of faces round a vertex its
+    own copy of that vertex, then keep the largest connected piece; the pockets
+    fall away. Returns (V, faces, dropped faces) or None when what would be
+    dropped is more than `max_drop` of the cage."""
+    V = list(V)
+    faces = [list(q) for q in faces]
+    inc = {}
+    for fi, q in enumerate(faces):
+        for v in q:
+            inc.setdefault(v, []).append(fi)
+    for v, fs in inc.items():
+        par = {f: f for f in fs}
+        by_edge = {}
+        for f in fs:
+            q = faces[f]
+            k = q.index(v)
+            for w in (q[k - 1], q[(k + 1) % len(q)]):
+                if w in by_edge:
+                    a, b = _find(par, by_edge[w]), _find(par, f)
+                    par[a] = b
+                else:
+                    by_edge[w] = f
+        groups = {}
+        for f in fs:
+            groups.setdefault(_find(par, f), []).append(f)
+        for g in list(groups.values())[1:]:
+            c = len(V)
+            V.append(V[v])
+            for f in g:
+                faces[f] = [c if x == v else x for x in faces[f]]
+    par = list(range(len(faces)))
+    first = {}
+    for fi, q in enumerate(faces):
+        for k in range(len(q)):
+            e = (min(q[k], q[k - 1]), max(q[k], q[k - 1]))
+            if e in first:
+                a, b = _find(par, first[e]), _find(par, fi)
+                par[a] = b
+            else:
+                first[e] = fi
+    comp = [_find(par, i) for i in range(len(faces))]
+    size = {}
+    for r in comp:
+        size[r] = size.get(r, 0) + 1
+    main = max(size, key=size.get)
+    dropped = len(faces) - size[main]
+    if dropped > max_drop * len(faces):
+        return None
+    faces = [tuple(q) for q, r in zip(faces, comp) if r == main]
+    return np.asarray(V, float), faces, dropped
+
+
+def _vertex_manifold(faces):
+    """Every vertex's faces form one fan, closed all the way round."""
+    nb = {}
+    for q in faces:
+        for k, v in enumerate(q):
+            d = nb.setdefault(v, {})
+            for w in (q[k - 1], q[(k + 1) % len(q)]):
+                d[w] = d.get(w, 0) + 1
+    for v, d in nb.items():
+        if any(c != 2 for c in d.values()):
+            return False
+    split = split_pinches(np.zeros((max(nb) + 1, 3)), faces, max_drop=0.0)
+    return split is not None and len(split[0]) == max(nb) + 1
+
+
+def quad_cage(mesh, quads, log=None):
+    """Instant Meshes, about `quads` quads. Its extraction ends in one regular
+    subdivision, so the vertex count asked for is a quarter of that. Small holes
+    in its output are closed; if the cage is still not a closed 2-manifold, the
+    target count is nudged and it runs again."""
+    import pynanoinstantmeshes as pim
+    Vin = np.asarray(mesh.vertices, np.float32)
+    Fin = np.asarray(mesh.faces, np.uint32)
+    for scale in (1.0, 1.04, 0.96, 1.08, 0.92, 1.13):
+        V, F = quiet(pim.remesh, Vin, Fin, max(50, int(quads * scale) // 4),
+                     rosy=4, posy=4, smooth_iter=2, deterministic=True)
+        V = np.asarray(V, float)
+        faces = []
+        for q in np.asarray(F):
+            u = []
+            for i in (int(x) for x in q):
+                if not u or u[-1] != i:
+                    u.append(i)
+            if len(u) > 1 and u[0] == u[-1]:
+                u.pop()
+            if len(u) >= 3:
+                faces.append(tuple(u))
+        V, faces, holes = close_holes(V, faces)
+        split = split_pinches(V, faces)
+        dropped = 0
+        if split is not None:
+            V, faces, dropped = split
+        faces, _ = O.dissolve_doublets(faces)
+        used = np.unique(np.concatenate([np.array(q) for q in faces]))
+        remap = -np.ones(len(V), np.int64)
+        remap[used] = np.arange(len(used))
+        V = V[used]
+        faces = [tuple(int(remap[i]) for i in q) for q in faces]
+        ok = (split is not None and all(c == 2 for c in _edge_uses(faces).values())
+              and _vertex_manifold(faces))
+        if log is not None and (holes or dropped or not ok or scale != 1.0):
+            log('cage x%.2f: %s, %d holes closed, %d pocket faces dropped'
+                % (scale, 'closed' if ok else 'still open, retrying', holes, dropped))
+        if ok:
+            break
+    else:
         raise RuntimeError('the quad remesh came back open; is the mesh closed?')
     faces = O.orient_faces(faces)
     tri = [(q[0], q[k - 1], q[k]) for q in faces for k in range(2, len(q))]
@@ -162,17 +324,27 @@ def solve(M, r, x0):
     return x
 
 
+def _vertex_normals(X, tris):
+    fn = np.cross(X[tris[:, 1]] - X[tris[:, 0]], X[tris[:, 2]] - X[tris[:, 0]])
+    vn = np.zeros_like(X)
+    for k in range(3):
+        np.add.at(vn, tris[:, k], fn)
+    return vn / np.maximum(np.linalg.norm(vn, axis=1), 1e-12)[:, None]
+
+
 def fit(mesh, surf, V, faces, iters=6, mu=1e-3, alpha=0.05, beta=1.0, samples=60000,
-        log=None, tag=''):
+        log=None, tag='', cos=0.3):
     """Control cage whose limit surface lies on the mesh.
 
     Point-to-plane both ways: every surface sample to its closest mesh point,
     and every mesh sample to its nearest surface sample - the second term is
     what stops the surface cutting across a ridge. A weak point-to-point term
     holds the samples from sliding, and a graph Laplacian on the control net
-    keeps it tame."""
+    keeps it tame. A pair whose normals disagree (cos below `cos`) is dropped:
+    across a thin wall the closest point is often on the far sheet, and pulling
+    to it folds the surface into itself."""
     n = len(V)
-    E, _tris = eval_operator(n, faces, 2)
+    E, tris = eval_operator(n, faces, 2)
     D = O.graph_laplacian(n, O.neighbours_from_quads(n, faces))
     Db = block3(D)
     Y, fy = trimesh.sample.sample_surface(mesh, samples, seed=1)
@@ -183,19 +355,25 @@ def fit(mesh, surf, V, faces, iters=6, mu=1e-3, alpha=0.05, beta=1.0, samples=60
     for it in range(iters):
         progress('Fitting the surface%s (%d/%d)' % (tag, it + 1, iters))
         X = E @ C
+        NX = _vertex_normals(X, tris)
         T, d, fi = surf.closest(X)
         Nt = surf.normals[fi]
-        A1 = hstack([diags(Nt[:, 0]) @ E, diags(Nt[:, 1]) @ E, diags(Nt[:, 2]) @ E]).tocsr()
-        b1 = (Nt * T).sum(1)
+        g1 = ((NX * Nt).sum(1) > cos).astype(float)
+        A1 = hstack([diags(g1 * Nt[:, 0]) @ E, diags(g1 * Nt[:, 1]) @ E,
+                     diags(g1 * Nt[:, 2]) @ E]).tocsr()
+        b1 = g1 * (Nt * T).sum(1)
         _dd, j = cKDTree(X).query(Y, workers=-1)
+        g2 = ((NX[j] * Ny).sum(1) > cos).astype(float)
         Ej = E[j]
-        A2 = hstack([diags(Ny[:, 0]) @ Ej, diags(Ny[:, 1]) @ Ej, diags(Ny[:, 2]) @ Ej]).tocsr()
-        b2 = (Ny * Y).sum(1)
-        bT = np.concatenate([T[:, 0], T[:, 1], T[:, 2]])
+        A2 = hstack([diags(g2 * Ny[:, 0]) @ Ej, diags(g2 * Ny[:, 1]) @ Ej,
+                     diags(g2 * Ny[:, 2]) @ Ej]).tocsr()
+        b2 = g2 * (Ny * Y).sum(1)
+        GE = block3(diags(g1)) @ Eb
+        bT = np.tile(g1, 3) * np.concatenate([T[:, 0], T[:, 1], T[:, 2]])
         w1, w2, w3 = 1.0 / len(X), beta / len(Y), alpha / len(X)
-        M = (w1 * (A1.T @ A1) + w2 * (A2.T @ A2) + w3 * (Eb.T @ Eb)
+        M = (w1 * (A1.T @ A1) + w2 * (A2.T @ A2) + w3 * (GE.T @ GE)
              + (mu / n) * (Db.T @ Db)).tocsr()
-        r = w1 * (A1.T @ b1) + w2 * (A2.T @ b2) + w3 * (Eb.T @ bT)
+        r = w1 * (A1.T @ b1) + w2 * (A2.T @ b2) + w3 * (GE.T @ bT)
         c = solve(M, r, np.concatenate([C[:, 0], C[:, 1], C[:, 2]]))
         C = np.column_stack([c[:n], c[n:2 * n], c[2 * n:]])
         kd_iters.append(float(d.mean()))
@@ -269,6 +447,32 @@ def limit_mesh(C, faces, levels=3):
     return trimesh.Trimesh(E @ C, tris, process=False)
 
 
+def crossings(V, T):
+    """Edges of a triangle mesh that pierce one of its own triangles not touching
+    either end: one BVH ray cast per edge, a second or two where a pairwise
+    triangle test takes minutes. Nonzero means the surface crosses itself, which
+    Fusion answers with a T-Spline and no body."""
+    import open3d as o3d
+    V = np.asarray(V, np.float32)
+    T = np.asarray(T, np.int64)
+    sc = o3d.t.geometry.RaycastingScene()
+    sc.add_triangles(o3d.core.Tensor(V), o3d.core.Tensor(T.astype(np.uint32)))
+    E = np.unique(np.sort(np.vstack([T[:, [0, 1]], T[:, [1, 2]], T[:, [2, 0]]]), axis=1),
+                  axis=0)
+    a = V[E[:, 0]]
+    d = V[E[:, 1]] - a
+    L = np.linalg.norm(d, axis=1)
+    keep = L > 0
+    E, a, d, L = E[keep], a[keep], d[keep] / L[keep, None], L[keep]
+    r = sc.list_intersections(o3d.core.Tensor(np.hstack([a, d]).astype(np.float32)))
+    ids = r['ray_ids'].numpy()
+    t = r['t_hit'].numpy()
+    tri = T[r['primitive_ids'].numpy()]
+    inside = (t > 1e-4 * L[ids]) & (t < L[ids] * (1 - 1e-4))
+    touch = (tri == E[ids, 0][:, None]).any(1) | (tri == E[ids, 1][:, None]).any(1)
+    return int(np.unique(ids[inside & ~touch]).size)
+
+
 # --------------------------------------------------------------------------- #
 # the job
 # --------------------------------------------------------------------------- #
@@ -282,6 +486,13 @@ def run(job, log):
     t0 = time.time()
     progress('Reading the mesh')
     mesh = load(job['v'], job['f'])
+    if not mesh.is_watertight and len(mesh.faces) > 100:
+        parts = mesh.split(only_watertight=False)
+        keep = [p for p in parts if len(p.faces) >= 0.01 * len(mesh.faces)]
+        if len(keep) < len(parts):
+            log('dropped %d stray shells (%d triangles)'
+                % (len(parts) - len(keep), len(mesh.faces) - sum(len(p.faces) for p in keep)))
+            mesh = trimesh.util.concatenate(keep)
     if not mesh.is_watertight and job.get('fill_gaps', True):
         trimesh.repair.fill_holes(mesh)
         log('open boundaries filled')
@@ -293,13 +504,14 @@ def run(job, log):
     h = float(job.get('element_mm') or 0.0) or auto_element(area)
     budget = float(job.get('budget_mm') or 0.0)
     limit_s = float(job.get('time_s', 60.0))
+    max_s = float(job.get('time_max_s', 180.0))
     log('mesh %d triangles, %.0f mm2, element %.2f mm' % (len(mesh.faces), area, h))
     tries = []
     best = None
     while True:
         t1 = time.time()
         progress('Quad remesh, element %.2f mm' % h)
-        V, faces = quad_cage(mesh, area / (h * h))
+        V, faces = quad_cage(mesh, area / (h * h), log)
         val = np.bincount(np.concatenate([np.array(q) for q in faces]), minlength=len(V))
         star = int((val != 4).sum())
         log('cage: %d quads, %d vertices, %d extraordinary (%.1f %%)'
@@ -307,23 +519,42 @@ def run(job, log):
         C = fit(mesh, surf, V, faces, log=log, tag=', element %.2f mm' % h)
         progress('Measuring, element %.2f mm' % h)
         cmp_ = compare(limit_mesh(C, faces), mesh)
+        progress('Checking for self-intersection, element %.2f mm' % h)
+        lm2 = limit_mesh(C, faces, 2)
+        nx = crossings(lm2.vertices, lm2.faces)
         dt = time.time() - t1
         row = {'element_mm': round(h, 3), 'quads': len(faces), 'extraordinary': star,
                'p99_mm': round(cmp_['worst_p99'], 4), 'max_mm': round(cmp_['worst_max'], 3),
-               'secs': round(dt, 1)}
+               'crossings': nx, 'secs': round(dt, 1)}
         tries.append(row)
-        log('element %.2f mm: p99 %.4f max %.3f mm in %.1f s'
-            % (h, cmp_['worst_p99'], cmp_['worst_max'], dt))
-        if best is None or cmp_['worst_p99'] < best[2]['worst_p99']:
-            best = (C, faces, cmp_, h, star)
+        log('element %.2f mm: p99 %.4f max %.3f mm, %d self-crossings, in %.1f s'
+            % (h, cmp_['worst_p99'], cmp_['worst_max'], nx, dt))
+        key = (nx > 0, cmp_['worst_p99'])
+        if best is None or key < best[5]:
+            best = (C, faces, cmp_, h, star, key)
         spent = time.time() - t0
-        # a finer cage costs about twice this one; only if it fits in the time
-        if (not budget or cmp_['worst_p99'] <= budget or h <= 0.8
-                or spent + 2.2 * dt > limit_s):
+        clean = not best[5][0]
+        # a finer cage costs about twice this one; only if it fits in the time.
+        # Fusion refuses a surface that crosses itself (walls thinner than the
+        # element), so until one comes out clean the allowance stretches to max_s
+        if h <= 0.8:
             break
-        h = max(0.8, h * 0.72)
+        if clean and (not budget or cmp_['worst_p99'] <= budget
+                      or spent + 2.2 * dt > limit_s):
+            break
+        if not clean and spent + 2.2 * dt > max_s:
+            break
+        # Instant Meshes gives a different cage for a slightly different count,
+        # so a folded try is retried a little finer rather than a full step
+        h = max(0.8, h * (0.72 if clean else 0.9))
 
-    C, faces, cmp_, h, star = best
+    C, faces, cmp_, h, star, key = best
+    if key[0]:
+        raise RuntimeError(
+            'the fitted surface folds into itself (%d places at the finest element '
+            'tried, %.2f mm), so Fusion would not make a body from it. This happens '
+            'on thin walls; try another element size, or use the faceted method.'
+            % (tries[-1]['crossings'], tries[-1]['element_mm']))
     offset = float(job.get('offset_mm') or 0.0)
     off_rep = None
     if offset:
@@ -336,7 +567,8 @@ def run(job, log):
                    'max_mm': float(dd.max())}
         log('offset %+.3f mm: achieved mean %.4f min %.4f max %.4f mm'
             % (offset, dd.mean(), dd.min(), dd.max()))
-    qa = tuple(np.array([q[k] for q in faces], np.int64) for k in range(4))
+    quads_only = [q for q in faces if len(q) == 4]
+    qa = tuple(np.array([q[k] for q in quads_only], np.int64) for k in range(4))
     folded, _l = O.folded_quads(C, qa)
     with open(job['tsm'], 'w', encoding='utf-8') as fh:
         fh.write(O.write_tsm(C * 0.1, faces))
