@@ -515,19 +515,64 @@ def worst_spots(P, d, above, count=4):
              'points': c} for p, v, c in spots]
 
 
-def compare(part, mesh, samples=200000):
+def compare(part, mesh, samples=200000, far=None):
     """Both directions between two triangle meshes: part -> mesh and mesh -> part,
-    over area-uniform samples plus the vertices."""
+    over area-uniform samples plus the vertices. With `far`, the second value
+    returned is the sample points further apart than that."""
     pa = np.vstack([trimesh.sample.sample_surface(part, samples, seed=3)[0], part.vertices])
     pb = np.vstack([trimesh.sample.sample_surface(mesh, samples, seed=4)[0], mesh.vertices])
     d1 = Surface(mesh).distance(pa)
     d2 = Surface(part).distance(pb)
     s1, s2 = stats(d1), stats(d2)
     worst = max(s1['p99'], s2['p99'])
-    return {'part_to_mesh': s1, 'mesh_to_part': s2,
-            'worst_p99': worst, 'worst_max': max(s1['max'], s2['max']),
-            'spots': worst_spots(np.vstack([pa, pb]), np.concatenate([d1, d2]),
-                                 max(0.3, 3.0 * worst))}
+    P, d = np.vstack([pa, pb]), np.concatenate([d1, d2])
+    out = {'part_to_mesh': s1, 'mesh_to_part': s2,
+           'worst_p99': worst, 'worst_max': max(s1['max'], s2['max']),
+           'spots': worst_spots(P, d, max(0.3, 3.0 * worst))}
+    return out if far is None else (out, P[d > far])
+
+
+def refine_cage(C, faces, sel):
+    """Split the faces in `sel` into quads around a face point and edge points
+    (one Catmull-Clark step, positions by averaging only: the fit that follows
+    moves them). A neighbour that is not split gains the midpoint of each edge it
+    shares with a split face and becomes a pentagon or hexagon, which the TSM
+    format and the subdivision operators take as they are.
+
+    This is how a wall thinner than the element gets followed: the fit cannot
+    bend a coarse cage around it without folding, a finer one only there can,
+    without paying for a finer cage everywhere."""
+    P = [np.asarray(x, float) for x in C]
+    ep = {}
+
+    def mid(a, b):
+        k = (a, b) if a < b else (b, a)
+        if k not in ep:
+            ep[k] = len(P)
+            P.append(0.5 * (P[a] + P[b]))
+        return ep[k]
+    for f in sel:
+        q = faces[f]
+        for k in range(len(q)):
+            mid(q[k], q[(k + 1) % len(q)])
+    out = []
+    for fi, q in enumerate(faces):
+        n = len(q)
+        if fi in sel:
+            c = len(P)
+            P.append(np.mean([P[i] for i in q], axis=0))
+            out.extend((q[k], mid(q[k], q[(k + 1) % n]), c, mid(q[k - 1], q[k]))
+                       for k in range(n))
+        else:
+            r = []
+            for k in range(n):
+                a, b = q[k], q[(k + 1) % n]
+                r.append(a)
+                e = ep.get((a, b) if a < b else (b, a))
+                if e is not None:
+                    r.append(e)
+            out.append(tuple(r))
+    return np.array(P), out
 
 
 def limit_mesh(C, faces, levels=3):
@@ -636,7 +681,10 @@ def run(job, log):
     area = float(mesh.area)
     h = float(job.get('element_mm') or 0.0) or auto_element(area)
     budget = float(job.get('budget_mm') or 0.0)
-    max_s = float(job.get('time_max_s', 180.0))
+    max_s = float(job.get('time_max_s', 300.0))
+    # deviations above this are local (thin walls, sharp ridges): a finer cage
+    # only there fixes them, see refine_cage
+    far = max(0.3, 3.0 * budget)
     log('mesh %d triangles, %.0f mm2, element %.2f mm' % (len(mesh.faces), area, h))
     tries = []
     best = None
@@ -657,7 +705,7 @@ def run(job, log):
         C = fit(mesh, surf, V, faces, h, fc, log=log, tag=', element %.2f mm' % h)
         progress('Measuring, element %.2f mm' % h)
         X3 = fc.E3 @ C
-        cmp_ = compare(trimesh.Trimesh(X3, fc.T3, process=False), mesh)
+        cmp_, farp = compare(trimesh.Trimesh(X3, fc.T3, process=False), mesh, far=far)
         progress('Checking for self-intersection, element %.2f mm' % h)
         nx = len(crossing_points(fc.E2 @ C, fc.T2))
         nc = len(crease_points(X3, fc.T3, fc.adj3))
@@ -670,7 +718,7 @@ def run(job, log):
             % (h, cmp_['worst_p99'], cmp_['worst_max'], nx, nc, dt))
         key = (nx + nc > 0, cmp_['worst_p99'])
         if best is None or key < best[5]:
-            best = (C, faces, cmp_, h, star, key)
+            best = (C, faces, cmp_, h, star, key, farp, fc)
         spent = time.time() - t0
         clean = not best[5][0]
         # a finer cage costs about twice this one; only if it fits in time_max_s.
@@ -678,7 +726,8 @@ def run(job, log):
         # fold, so a finer cage is what brings such a spot within the budget
         if h <= 0.8:
             break
-        if clean and (not budget or best[5][1] <= budget):
+        # close to the budget, what is left is mostly local: refine below instead
+        if clean and (not budget or best[5][1] <= 1.25 * budget):
             break
         if spent + 2.2 * dt > max_s:
             break
@@ -686,7 +735,43 @@ def run(job, log):
         # so a folded try is retried a little finer rather than a full step
         h = max(0.8, h * (0.72 if clean else 0.9))
 
-    C, faces, cmp_, h, star, key = best
+    C, faces, cmp_, h, star, key, farp, fc = best
+    hl, dt = h, tries[-1]['secs']
+    for rnd in range(3):
+        if key[0] or not len(farp) or time.time() - t0 + 1.2 * dt > max_s:
+            break
+        t1 = time.time()
+        near = set()
+        for lst in cKDTree(C).query_ball_point(farp, hl):
+            near.update(lst)
+        sel = {i for i, q in enumerate(faces) if any(v in near for v in q)}
+        progress('Refining %d faces around thin walls (%d)' % (len(sel), rnd + 1))
+        C2, f2 = refine_cage(C, faces, sel)
+        hl *= 0.5
+        fc2 = FoldCheck(len(C2), f2)
+        C2, _nf = unfold(C2, f2, hl, fc2)
+        C2 = fit(mesh, surf, C2, f2, hl, fc2, iters=4, log=log,
+                 tag=', refining (%d)' % (rnd + 1))
+        progress('Measuring the refined surface (%d)' % (rnd + 1))
+        X3 = fc2.E3 @ C2
+        cmp2, farp2 = compare(trimesh.Trimesh(X3, fc2.T3, process=False), mesh, far=far)
+        nx = len(crossing_points(fc2.E2 @ C2, fc2.T2))
+        nc = len(crease_points(X3, fc2.T3, fc2.adj3))
+        dt = time.time() - t1
+        val = np.bincount(np.concatenate([np.array(q) for q in f2]), minlength=len(C2))
+        tries.append({'element_mm': round(hl, 3), 'refined_faces': len(sel), 'quads': len(f2),
+                      'extraordinary': int((val != 4).sum()),
+                      'p99_mm': round(cmp2['worst_p99'], 4),
+                      'max_mm': round(cmp2['worst_max'], 3), 'crossings': nx, 'creases': nc,
+                      'secs': round(dt, 1)})
+        ok = (not nx and not nc and cmp2['worst_max'] < cmp_['worst_max']
+              and cmp2['worst_p99'] <= 1.1 * cmp_['worst_p99'])
+        log('refined %d faces to %.2f mm: p99 %.4f max %.3f mm, %d self-crossings, '
+            '%d creases, in %.1f s%s' % (len(sel), hl, cmp2['worst_p99'], cmp2['worst_max'],
+                                         nx, nc, dt, '' if ok else '; not kept'))
+        if not ok:
+            break
+        C, faces, cmp_, farp, star = C2, f2, cmp2, farp2, int((val != 4).sum())
     if key[0]:
         raise RuntimeError(
             'the fitted surface folds into itself (%d crossings and %d creases at the '
