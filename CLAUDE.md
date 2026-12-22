@@ -34,6 +34,14 @@ budget. Read `STATUS.md` when the task continues earlier work.
   good one octant by octant, `import_tsm` each mix, and recurse into the octant
   that fails.
 
+- Thin walls are handled by local refinement, not a smaller global element.
+  Faces near spots more than max(0.3, 3 x budget) off are split 1->4
+  (Catmull-Clark). Their unsplit neighbours become pentagons or hexagons; Fusion
+  accepts n-gon cages, and `write_tsm` and `subdivision_matrix` support them.
+  A threshold equal to the budget refines most of the cage and is too slow.
+- The dev `capture` command needs the full `ViewOrientations` name, such as
+  `IsoTopRightViewOrientation`.
+
 ## Data
 Test meshes are patient anatomy. Keep them in the session scratchpad, never in
 this repo.
