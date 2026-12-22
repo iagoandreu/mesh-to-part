@@ -201,9 +201,19 @@ def split_pinches(V, faces, max_drop=0.01):
         groups = {}
         for f in fs:
             groups.setdefault(_find(par, f), []).append(f)
-        for g in list(groups.values())[1:]:
+        if len(groups) < 2:
+            continue
+        # the copies would sit on one point, where the surface touches itself;
+        # Fusion refuses that, so each copy moves a third of the way into its fan
+        p = np.asarray(V[v], float)
+        for i, g in enumerate(groups.values()):
+            ring = np.array([V[x] for f in g for x in faces[f] if x != v], float)
+            q = p + (ring.mean(0) - p) / 3.0
+            if i == 0:
+                V[v] = q
+                continue
             c = len(V)
-            V.append(V[v])
+            V.append(q)
             for f in g:
                 faces[f] = [c if x == v else x for x in faces[f]]
     par = list(range(len(faces)))
@@ -226,6 +236,26 @@ def split_pinches(V, faces, max_drop=0.01):
         return None
     faces = [tuple(q) for q, r in zip(faces, comp) if r == main]
     return np.asarray(V, float), faces, dropped
+
+
+def separate_touching(V, faces):
+    """Instant Meshes can leave two vertices that share no edge on the very same
+    point: the surface touches itself there, which no crossing test sees and
+    Fusion refuses. Move each of them a third of the way into its own fan."""
+    V = np.asarray(V, float).copy()
+    ring = {}
+    for q in faces:
+        for k, v in enumerate(q):
+            ring.setdefault(v, set()).update((q[k - 1], q[(k + 1) % len(q)]))
+    el = np.mean([np.linalg.norm(V[q[0]] - V[q[1]]) for q in faces])
+    moved = 0
+    for i, j in cKDTree(V).query_pairs(0.05 * el):
+        if j in ring.get(i, ()):
+            continue
+        for v in (i, j):
+            V[v] += (V[list(ring[v])].mean(0) - V[v]) / 3.0
+        moved += 1
+    return V, moved
 
 
 def _vertex_manifold(faces):
@@ -278,9 +308,11 @@ def quad_cage(mesh, quads, log=None):
         faces = [tuple(int(remap[i]) for i in q) for q in faces]
         ok = (split is not None and all(c == 2 for c in _edge_uses(faces).values())
               and _vertex_manifold(faces))
-        if log is not None and (holes or dropped or not ok or scale != 1.0):
-            log('cage x%.2f: %s, %d holes closed, %d pocket faces dropped'
-                % (scale, 'closed' if ok else 'still open, retrying', holes, dropped))
+        V, touching = separate_touching(V, faces)
+        if log is not None and (holes or dropped or touching or not ok or scale != 1.0):
+            log('cage x%.2f: %s, %d holes closed, %d pocket faces dropped, %d touching '
+                'vertices parted' % (scale, 'closed' if ok else 'still open, retrying',
+                                     holes, dropped, touching))
         if ok:
             break
     else:
@@ -332,8 +364,39 @@ def _vertex_normals(X, tris):
     return vn / np.maximum(np.linalg.norm(vn, axis=1), 1e-12)[:, None]
 
 
-def fit(mesh, surf, V, faces, iters=6, mu=1e-3, alpha=0.05, beta=1.0, samples=60000,
-        log=None, tag='', cos=0.3):
+def relax_cage(surf, V, faces, iters=10, w=0.5):
+    """Tangential umbrella smoothing of the cage, each step projected back onto
+    the mesh: Instant Meshes leaves crowded, skewed vertices whose limit surface
+    folds before any fitting."""
+    D = O.graph_laplacian(len(V), O.neighbours_from_quads(len(V), faces))
+    P = np.asarray(V, float).copy()
+    for _ in range(iters):
+        _T, _d, fi = surf.closest(P)
+        n = surf.normals[fi]
+        L = -(D @ P)
+        L -= (L * n).sum(1)[:, None] * n
+        P = surf.closest(P + w * L)[0]
+    return P
+
+
+def unfold(C, faces, h, fc, D=None, rounds=30, w=0.5):
+    """Laplacian smoothing of the control points within 2.5 elements of each
+    fold, until the limit surface has none or `rounds` runs out."""
+    if D is None:
+        D = O.graph_laplacian(len(C), O.neighbours_from_quads(len(C), faces))
+    C = C.copy()
+    for _ in range(rounds):
+        P = fc(C)
+        if not len(P):
+            return C, 0
+        near = np.unique(np.concatenate(
+            [np.array(x, int) for x in cKDTree(C).query_ball_point(P, 2.5 * h)]))
+        C[near] -= w * (D @ C)[near]
+    return C, len(fc(C))
+
+
+def fit(mesh, surf, V, faces, h, fc=None, iters=6, mu=1e-3, alpha=0.05, beta=1.0,
+        samples=60000, log=None, tag='', cos=0.3):
     """Control cage whose limit surface lies on the mesh.
 
     Point-to-plane both ways: every surface sample to its closest mesh point,
@@ -342,16 +405,24 @@ def fit(mesh, surf, V, faces, iters=6, mu=1e-3, alpha=0.05, beta=1.0, samples=60
     holds the samples from sliding, and a graph Laplacian on the control net
     keeps it tame. A pair whose normals disagree (cos below `cos`) is dropped:
     across a thin wall the closest point is often on the far sheet, and pulling
-    to it folds the surface into itself."""
+    to it folds the surface into itself.
+
+    Each step is checked for folds (self-crossings and creases, see `folds`).
+    Where it makes more than the cage had, the control points within 2.5
+    elements of them do not move, and the step tapers to that over three rings
+    (a hard edge between moved and held points makes a crease of its own); those
+    points are also held smoother in the next solves. Over a wall thinner than
+    the element the surface then stays off one face rather than folding."""
     n = len(V)
-    E, tris = eval_operator(n, faces, 2)
+    fc = fc or FoldCheck(n, faces)
+    E, tris = fc.E2, fc.T2
     D = O.graph_laplacian(n, O.neighbours_from_quads(n, faces))
     Db = block3(D)
     Y, fy = trimesh.sample.sample_surface(mesh, samples, seed=1)
     Ny = surf.normals[fy]
     Eb = block3(E)
     C = np.asarray(V, float).copy()
-    kd_iters = []
+    W = np.zeros(n)
     for it in range(iters):
         progress('Fitting the surface%s (%d/%d)' % (tag, it + 1, iters))
         X = E @ C
@@ -372,14 +443,31 @@ def fit(mesh, surf, V, faces, iters=6, mu=1e-3, alpha=0.05, beta=1.0, samples=60
         bT = np.tile(g1, 3) * np.concatenate([T[:, 0], T[:, 1], T[:, 2]])
         w1, w2, w3 = 1.0 / len(X), beta / len(Y), alpha / len(X)
         M = (w1 * (A1.T @ A1) + w2 * (A2.T @ A2) + w3 * (GE.T @ GE)
-             + (mu / n) * (Db.T @ Db)).tocsr()
+             + (1.0 / n) * (Db.T @ block3(diags(mu + W)) @ Db)).tocsr()
         r = w1 * (A1.T @ b1) + w2 * (A2.T @ b2) + w3 * (GE.T @ bT)
         c = solve(M, r, np.concatenate([C[:, 0], C[:, 1], C[:, 2]]))
-        C = np.column_stack([c[:n], c[n:2 * n], c[2 * n:]])
-        kd_iters.append(float(d.mean()))
+        step = np.column_stack([c[:n], c[n:2 * n], c[2 * n:]]) - C
+        n0 = len(fc(C))
+        t = np.ones(n)
+        for _k in range(12):
+            Ct = C + t[:, None] * step
+            P = fc(Ct)
+            if len(P) <= n0:
+                break
+            near = np.unique(np.concatenate(
+                [np.array(x, int) for x in cKDTree(Ct).query_ball_point(P, 2.5 * h)]))
+            t[near] = 0.0
+            W[near] = np.clip(W[near] * 4.0, 1.0, 256.0)
+            for _ in range(3):
+                t = np.minimum(t, t - D @ t)
+            t = np.clip(t, 0.0, 1.0)
+        else:
+            Ct, P = C, [0] * n0
+        C = Ct
         if log:
-            log('  fit %d/%d: surface to mesh mean %.4f max %.3f mm'
-                % (it + 1, iters, d.mean(), d.max()))
+            log('  fit %d/%d: surface to mesh mean %.4f max %.3f mm, %d control points '
+                'held back, %d folds' % (it + 1, iters, d.mean(), d.max(),
+                                         int((t < 1).sum()), len(P)))
     return C
 
 
@@ -447,11 +535,11 @@ def limit_mesh(C, faces, levels=3):
     return trimesh.Trimesh(E @ C, tris, process=False)
 
 
-def crossings(V, T):
-    """Edges of a triangle mesh that pierce one of its own triangles not touching
-    either end: one BVH ray cast per edge, a second or two where a pairwise
-    triangle test takes minutes. Nonzero means the surface crosses itself, which
-    Fusion answers with a T-Spline and no body."""
+def crossing_points(V, T):
+    """Midpoints of the edges of a triangle mesh that pierce one of its own
+    triangles not touching either end: one BVH ray cast per edge, a second or two
+    where a pairwise triangle test takes minutes. Any means the surface crosses
+    itself, which Fusion answers with a T-Spline and no body."""
     import open3d as o3d
     V = np.asarray(V, np.float32)
     T = np.asarray(T, np.int64)
@@ -470,7 +558,52 @@ def crossings(V, T):
     tri = T[r['primitive_ids'].numpy()]
     inside = (t > 1e-4 * L[ids]) & (t < L[ids] * (1 - 1e-4))
     touch = (tri == E[ids, 0][:, None]).any(1) | (tri == E[ids, 1][:, None]).any(1)
-    return int(np.unique(ids[inside & ~touch]).size)
+    ids = np.unique(ids[inside & ~touch])
+    return 0.5 * (V[E[ids, 0]] + V[E[ids, 1]]).astype(float)
+
+
+def crossings(V, T):
+    return len(crossing_points(V, T))
+
+
+def tri_adjacency(T):
+    """The two triangles on each interior edge, and the edge."""
+    T = np.asarray(T, np.int64)
+    e = np.sort(np.vstack([T[:, [0, 1]], T[:, [1, 2]], T[:, [2, 0]]]), axis=1)
+    t = np.tile(np.arange(len(T)), 3)
+    o = np.lexsort((e[:, 1], e[:, 0]))
+    e, t = e[o], t[o]
+    same = (e[1:] == e[:-1]).all(1)
+    return t[:-1][same], t[1:][same], e[:-1][same]
+
+
+def crease_points(X, T, adj, lim=-0.3):
+    """Midpoints of the edges where the surface turns back on itself: the two
+    triangles' normals more than about 107 degrees apart. Such a pleat crosses
+    nothing, yet Fusion makes no body from it either; see FoldCheck."""
+    a, b, e = adj
+    T = np.asarray(T)
+    n = np.cross(X[T[:, 1]] - X[T[:, 0]], X[T[:, 2]] - X[T[:, 0]])
+    n /= np.maximum(np.linalg.norm(n, axis=1), 1e-12)[:, None]
+    bad = (n[a] * n[b]).sum(1) < lim
+    return 0.5 * (X[e[bad, 0]] + X[e[bad, 1]])
+
+
+class FoldCheck:
+    """Where the limit surface of a cage over these faces folds: edges of the
+    twice-subdivided surface that cross it, and creases of the three-times
+    subdivided one. Creases are judged one level finer because a tight but
+    smooth bend reads as a crease at two levels: Fusion took a cage at -0.66
+    there (-0.15 at three) and refused one at -0.50 (-0.82 at three)."""
+
+    def __init__(self, n, faces):
+        self.E2, self.T2 = eval_operator(n, faces, 2)
+        self.E3, self.T3 = eval_operator(n, faces, 3)
+        self.adj3 = tri_adjacency(self.T3)
+
+    def __call__(self, C):
+        return np.vstack([crossing_points(self.E2 @ C, self.T2),
+                          crease_points(self.E3 @ C, self.T3, self.adj3)])
 
 
 # --------------------------------------------------------------------------- #
@@ -503,7 +636,6 @@ def run(job, log):
     area = float(mesh.area)
     h = float(job.get('element_mm') or 0.0) or auto_element(area)
     budget = float(job.get('budget_mm') or 0.0)
-    limit_s = float(job.get('time_s', 60.0))
     max_s = float(job.get('time_max_s', 180.0))
     log('mesh %d triangles, %.0f mm2, element %.2f mm' % (len(mesh.faces), area, h))
     tries = []
@@ -516,33 +648,39 @@ def run(job, log):
         star = int((val != 4).sum())
         log('cage: %d quads, %d vertices, %d extraordinary (%.1f %%)'
             % (len(faces), len(V), star, 100.0 * star / len(V)))
-        C = fit(mesh, surf, V, faces, log=log, tag=', element %.2f mm' % h)
+        progress('Relaxing the cage, element %.2f mm' % h)
+        V = relax_cage(surf, V, faces)
+        fc = FoldCheck(len(V), faces)
+        V, nf = unfold(V, faces, h, fc)
+        if nf:
+            log('cage: %d folds left after relaxing' % nf)
+        C = fit(mesh, surf, V, faces, h, fc, log=log, tag=', element %.2f mm' % h)
         progress('Measuring, element %.2f mm' % h)
-        cmp_ = compare(limit_mesh(C, faces), mesh)
+        X3 = fc.E3 @ C
+        cmp_ = compare(trimesh.Trimesh(X3, fc.T3, process=False), mesh)
         progress('Checking for self-intersection, element %.2f mm' % h)
-        lm2 = limit_mesh(C, faces, 2)
-        nx = crossings(lm2.vertices, lm2.faces)
+        nx = len(crossing_points(fc.E2 @ C, fc.T2))
+        nc = len(crease_points(X3, fc.T3, fc.adj3))
         dt = time.time() - t1
         row = {'element_mm': round(h, 3), 'quads': len(faces), 'extraordinary': star,
                'p99_mm': round(cmp_['worst_p99'], 4), 'max_mm': round(cmp_['worst_max'], 3),
-               'crossings': nx, 'secs': round(dt, 1)}
+               'crossings': nx, 'creases': nc, 'secs': round(dt, 1)}
         tries.append(row)
-        log('element %.2f mm: p99 %.4f max %.3f mm, %d self-crossings, in %.1f s'
-            % (h, cmp_['worst_p99'], cmp_['worst_max'], nx, dt))
-        key = (nx > 0, cmp_['worst_p99'])
+        log('element %.2f mm: p99 %.4f max %.3f mm, %d self-crossings, %d creases, in %.1f s'
+            % (h, cmp_['worst_p99'], cmp_['worst_max'], nx, nc, dt))
+        key = (nx + nc > 0, cmp_['worst_p99'])
         if best is None or key < best[5]:
             best = (C, faces, cmp_, h, star, key)
         spent = time.time() - t0
         clean = not best[5][0]
-        # a finer cage costs about twice this one; only if it fits in the time.
-        # Fusion refuses a surface that crosses itself (walls thinner than the
-        # element), so until one comes out clean the allowance stretches to max_s
+        # a finer cage costs about twice this one; only if it fits in time_max_s.
+        # Over a wall thinner than the element the fit holds back rather than
+        # fold, so a finer cage is what brings such a spot within the budget
         if h <= 0.8:
             break
-        if clean and (not budget or cmp_['worst_p99'] <= budget
-                      or spent + 2.2 * dt > limit_s):
+        if clean and (not budget or best[5][1] <= budget):
             break
-        if not clean and spent + 2.2 * dt > max_s:
+        if spent + 2.2 * dt > max_s:
             break
         # Instant Meshes gives a different cage for a slightly different count,
         # so a folded try is retried a little finer rather than a full step
@@ -551,10 +689,11 @@ def run(job, log):
     C, faces, cmp_, h, star, key = best
     if key[0]:
         raise RuntimeError(
-            'the fitted surface folds into itself (%d places at the finest element '
-            'tried, %.2f mm), so Fusion would not make a body from it. This happens '
-            'on thin walls; try another element size, or use the faceted method.'
-            % (tries[-1]['crossings'], tries[-1]['element_mm']))
+            'the fitted surface folds into itself (%d crossings and %d creases at the '
+            'finest element tried, %.2f mm), so Fusion would not make a body from it. '
+            'This happens on thin walls; try another element size, or use the faceted '
+            'method.' % (tries[-1]['crossings'], tries[-1]['creases'],
+                         tries[-1]['element_mm']))
     offset = float(job.get('offset_mm') or 0.0)
     off_rep = None
     if offset:
