@@ -39,6 +39,15 @@ budget. Read `STATUS.md` when the task continues earlier work.
   (Catmull-Clark). Their unsplit neighbours become pentagons or hexagons; Fusion
   accepts n-gon cages, and `write_tsm` and `subdivision_matrix` support them.
   A threshold equal to the budget refines most of the cage and is too slow.
+- Instant Meshes keeps only the largest connected piece of a multi-shell input
+  (vessel trees, several bones), which reads as an open cage. `quad_cage`
+  therefore cages each shell on its own and joins them; Fusion may then return
+  one Form body per shell. A vessel narrower than the element (distal
+  arteries, 0.3-0.5 mm) is cut at the neck at ANY density. Order in `run`:
+  strict cage -> `thicken_necks` (min diameter 1.25..2.5 x element) -> cage of
+  separate pieces. Finer input or finer element does NOT help.
+- A failed engine run leaves its input in `devjobs/last_failed_{v,f}.bin`
+  (patient data: move it to the scratchpad, never into the repo).
 - The dev `capture` command needs the full `ViewOrientations` name, such as
   `IsoTopRightViewOrientation`.
 

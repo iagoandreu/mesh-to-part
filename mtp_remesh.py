@@ -172,14 +172,16 @@ def _find(par, x):
     return x
 
 
-def split_pinches(V, faces, max_drop=0.01):
+def split_pinches(V, faces, max_drop=0.01, min_piece=0):
     """Instant Meshes also leaves a few tiny closed pockets - two or three faces
     folded shut on themselves - hanging off the surface by a single vertex, and
     closing a pinched hole can make more. Fusion refuses such a cage outright
     ("invalid argument tsmDescription"). Give each fan of faces round a vertex its
     own copy of that vertex, then keep the largest connected piece; the pockets
     fall away. Returns (V, faces, dropped faces) or None when what would be
-    dropped is more than `max_drop` of the cage."""
+    dropped is more than `max_drop` of the cage. With `min_piece`, every piece of
+    at least that many faces is kept, not just the largest: a vessel tree whose
+    thin necks the quad remesh cuts comes back as several closed segments."""
     V = list(V)
     faces = [list(q) for q in faces]
     inc = {}
@@ -231,10 +233,11 @@ def split_pinches(V, faces, max_drop=0.01):
     for r in comp:
         size[r] = size.get(r, 0) + 1
     main = max(size, key=size.get)
-    dropped = len(faces) - size[main]
+    keep = {r for r, k in size.items() if r == main or (min_piece and k >= min_piece)}
+    dropped = len(faces) - sum(size[r] for r in keep)
     if dropped > max_drop * len(faces):
         return None
-    faces = [tuple(q) for q, r in zip(faces, comp) if r == main]
+    faces = [tuple(q) for q, r in zip(faces, comp) if r in keep]
     return np.asarray(V, float), faces, dropped
 
 
@@ -258,7 +261,7 @@ def separate_touching(V, faces):
     return V, moved
 
 
-def _vertex_manifold(faces):
+def _vertex_manifold(faces, min_piece=0):
     """Every vertex's faces form one fan, closed all the way round."""
     nb = {}
     for q in faces:
@@ -269,11 +272,32 @@ def _vertex_manifold(faces):
     for v, d in nb.items():
         if any(c != 2 for c in d.values()):
             return False
-    split = split_pinches(np.zeros((max(nb) + 1, 3)), faces, max_drop=0.0)
+    split = split_pinches(np.zeros((max(nb) + 1, 3)), faces, max_drop=0.0,
+                          min_piece=min_piece)
     return split is not None and len(split[0]) == max(nb) + 1
 
 
-def quad_cage(mesh, quads, log=None):
+def quad_cage(mesh, quads, log=None, pieces=True):
+    """One cage per connected shell (arteries, vessel trees, several bones in one
+    mesh body): Instant Meshes keeps only the largest piece of a multi-shell
+    input, so each shell is remeshed on its own, with its share of the quads by
+    area, and the cages are joined. A single shell goes straight through."""
+    parts = mesh.split(only_watertight=False)
+    if len(parts) <= 1:
+        return _quad_cage_shell(mesh, quads, log, pieces)
+    if log is not None:
+        log('%d separate shells: one cage each' % len(parts))
+    area = float(sum(p.area for p in parts)) or 1.0
+    Vs, Fs, n = [], [], 0
+    for p in parts:
+        V, faces = _quad_cage_shell(p, quads * float(p.area) / area, log, pieces)
+        Vs.append(V)
+        Fs.extend(tuple(i + n for i in q) for q in faces)
+        n += len(V)
+    return np.vstack(Vs), Fs
+
+
+def _quad_cage_shell(mesh, quads, log=None, pieces=True):
     """Instant Meshes, about `quads` quads. Its extraction ends in one regular
     subdivision, so the vertex count asked for is a quarter of that. Small holes
     in its output are closed; if the cage is still not a closed 2-manifold, the
@@ -281,7 +305,15 @@ def quad_cage(mesh, quads, log=None):
     import pynanoinstantmeshes as pim
     Vin = np.asarray(mesh.vertices, np.float32)
     Fin = np.asarray(mesh.faces, np.uint32)
-    for scale in (1.0, 1.04, 0.96, 1.08, 0.92, 1.13):
+    # the last, finer tries are for thin tubes (small vessels) that collapse at
+    # the requested density
+    # Last resort, only after every single-piece try failed: vessels that narrow
+    # below the element (distal arteries, 0.3-0.5 mm) are cut at the neck. Keep
+    # every closed piece of 12+ faces; the gap at each neck shows in the
+    # measured deviation.
+    plan = ([(s, 0) for s in (1.0, 1.04, 0.96, 1.08, 0.92, 1.13, 1.5, 2.2, 3.2)]
+            + ([(s, 12) for s in (3.2, 2.2, 1.5, 1.0)] if pieces else []))
+    for scale, min_piece in plan:
         V, F = quiet(pim.remesh, Vin, Fin, max(50, int(quads * scale) // 4),
                      rosy=4, posy=4, smooth_iter=2, deterministic=True)
         V = np.asarray(V, float)
@@ -296,7 +328,8 @@ def quad_cage(mesh, quads, log=None):
             if len(u) >= 3:
                 faces.append(tuple(u))
         V, faces, holes = close_holes(V, faces)
-        split = split_pinches(V, faces)
+        split = split_pinches(V, faces, max_drop=0.05 if min_piece else 0.01,
+                              min_piece=min_piece)
         dropped = 0
         if split is not None:
             V, faces, dropped = split
@@ -307,21 +340,61 @@ def quad_cage(mesh, quads, log=None):
         V = V[used]
         faces = [tuple(int(remap[i]) for i in q) for q in faces]
         ok = (split is not None and all(c == 2 for c in _edge_uses(faces).values())
-              and _vertex_manifold(faces))
+              and _vertex_manifold(faces, min_piece))
         V, touching = separate_touching(V, faces)
         if log is not None and (holes or dropped or touching or not ok or scale != 1.0):
-            log('cage x%.2f: %s, %d holes closed, %d pocket faces dropped, %d touching '
-                'vertices parted' % (scale, 'closed' if ok else 'still open, retrying',
+            log('cage x%.2f%s: %s, %d holes closed, %d pocket faces dropped, %d touching '
+                'vertices parted' % (scale, ' (pieces)' if min_piece else '',
+                                     'closed' if ok else 'still open, retrying',
                                      holes, dropped, touching))
         if ok:
             break
     else:
         raise RuntimeError('the quad remesh came back open; is the mesh closed?')
     faces = O.orient_faces(faces)
-    tri = [(q[0], q[k - 1], q[k]) for q in faces for k in range(2, len(q))]
-    if trimesh.Trimesh(V, np.array(tri), process=False).volume < 0:
-        faces = [tuple(reversed(q)) for q in faces]
+    # outward, piece by piece: orient_faces picks each piece's winding on its own
+    tm = trimesh.Trimesh(V, np.array([(q[0], q[k - 1], q[k]) for q in faces
+                                      for k in range(2, len(q))]), process=False)
+    lab = np.repeat(np.arange(len(faces)), [len(q) - 2 for q in faces])
+    comp = trimesh.graph.connected_component_labels(tm.face_adjacency, len(tm.faces))
+    flip = set()
+    for c in np.unique(comp):
+        sel = comp == c
+        if trimesh.Trimesh(V, tm.faces[sel], process=False).volume < 0:
+            flip.update(lab[sel].tolist())
+    faces = [tuple(reversed(q)) if i in flip else q for i, q in enumerate(faces)]
+    pieces = len(np.unique(comp))
+    if pieces > 1 and log is not None:
+        log('WARNING: the cage is %d separate pieces: the mesh narrows below the '
+            'element somewhere (thin vessel); the gaps show in the deviation' % pieces)
     return V, faces
+
+
+def local_diameter(mesh, dmax, k=96):
+    """Per vertex, the distance to the nearest vertex on the opposite wall
+    (normals facing away), capped at dmax: the diameter of a vessel there."""
+    P = np.asarray(mesh.vertices, float)
+    N = np.asarray(mesh.vertex_normals, float)
+    d, j = cKDTree(P).query(P, k=min(k, len(P)), distance_upper_bound=dmax)
+    ok = np.isfinite(d)
+    jj = np.where(ok, j, 0)
+    opp = ok & (np.einsum('ij,ikj->ik', N, N[jj]) < -0.3)
+    return np.where(opp, d, np.inf).min(1).clip(max=dmax)
+
+
+def thicken_necks(mesh, dmin, smooth=10):
+    """Push the wall outward wherever the mesh is thinner than `dmin` (vessels
+    narrowing below the element, which the quad remesh cuts), blended into the
+    surroundings. Returns (mesh, largest move in mm)."""
+    delta = np.maximum(0.0, (dmin - local_diameter(mesh, dmin)) / 2.0)
+    nb = mesh.vertex_neighbors
+    for _ in range(smooth):
+        delta = np.maximum(delta, 0.5 * delta
+                           + 0.5 * np.array([delta[n].mean() if len(n) else 0.0
+                                             for n in nb]))
+    out = trimesh.Trimesh(mesh.vertices + delta[:, None] * mesh.vertex_normals,
+                          mesh.faces, process=False)
+    return out, float(delta.max())
 
 
 def eval_operator(n, faces, levels):
@@ -691,7 +764,25 @@ def run(job, log):
     while True:
         t1 = time.time()
         progress('Quad remesh, element %.2f mm' % h)
-        V, faces = quad_cage(mesh, area / (h * h), log)
+        try:
+            V, faces = quad_cage(mesh, area / (h * h), log, pieces=False)
+        except RuntimeError:
+            # thin vessels: thicken the necks just enough for one closed cage;
+            # only if that fails, a cage of separate pieces (gaps at the necks)
+            V = None
+            for fac in (1.25, 1.5, 2.0, 2.5):
+                progress('Thickening thin necks to %.2f mm' % (fac * h))
+                tm, moved = thicken_necks(mesh, fac * h)
+                try:
+                    V, faces = quad_cage(tm, area / (h * h), log, pieces=False)
+                except RuntimeError:
+                    continue
+                log('WARNING: thin necks thickened to %.2f mm diameter so the part '
+                    'stays continuous (wall moved up to %.2f mm there)' % (fac * h, moved))
+                mesh, surf = tm, Surface(tm)
+                break
+            if V is None:
+                V, faces = quad_cage(mesh, area / (h * h), log)
         val = np.bincount(np.concatenate([np.array(q) for q in faces]), minlength=len(V))
         star = int((val != 4).sum())
         log('cage: %d quads, %d vertices, %d extraordinary (%.1f %%)'

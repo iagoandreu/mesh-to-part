@@ -4221,6 +4221,8 @@ def remesh_part(app, src_body, o, progress=None):
             'budget_mm': float(o['max_error_mm']),
             'fill_gaps': bool(o.get('fill_gaps', True)), 'time_s': 60.0}, progress)
         rep['engine'] = res
+        rep['warnings'].extend(l[len('WARNING: '):] for l in res.get('log', [])
+                               if l.startswith('WARNING: '))
 
         step('Building the Form body')
         try:
@@ -4239,21 +4241,30 @@ def remesh_part(app, src_body, o, progress=None):
             ff.finishEdit()
         if tb is None or ff.bodies.count == 0:
             raise RuntimeError('Fusion did not accept the cage (self-intersecting?)')
-        body = ff.bodies.item(0)
+        # a mesh of several separate shells (arteries) gives one body per shell
+        bodies = [ff.bodies.item(i) for i in range(ff.bodies.count)]
         off = float(o.get('remesh_offset_mm', 0.0))
-        body.name = ('%s [part]' % src_body.name if not off
-                     else '%s [offset %+.2f]' % (src_body.name, off))
-        rep['body'] = body.name
+        name = ('%s [part]' % src_body.name if not off
+                else '%s [offset %+.2f]' % (src_body.name, off))
+        for i, b in enumerate(bodies):
+            b.name = name if i == 0 else '%s %d' % (name, i + 1)
+        solid = all(b.isSolid for b in bodies)
+        rep['body'] = name if len(bodies) == 1 else '%s (%d bodies)' % (name, len(bodies))
         rep['form_s'] = round(time.time() - t1, 1)
-        rep.update({'faces': body.faces.count, 'solid': body.isSolid,
-                    'volume_mm3': body.volume * 1000.0 if body.isSolid else None})
+        rep.update({'faces': sum(b.faces.count for b in bodies), 'solid': solid,
+                    'volume_mm3': (sum(b.volume for b in bodies) * 1000.0
+                                   if solid else None)})
 
         step('Measuring the body')
-        mc = body.meshManager.createMeshCalculator()
-        mc.surfaceTolerance = 0.001          # 0.01 mm
-        tm = mc.calculate()
-        pv, pf = _write_bins(stem + '_part', list(tm.nodeCoordinatesAsDouble),
-                             list(tm.nodeIndices))
+        pc, pi = [], []
+        for b in bodies:
+            mc = b.meshManager.createMeshCalculator()
+            mc.surfaceTolerance = 0.001          # 0.01 mm
+            tm = mc.calculate()
+            n0 = len(pc) // 3
+            pc.extend(tm.nodeCoordinatesAsDouble)
+            pi.extend(i + n0 for i in tm.nodeIndices)
+        pv, pf = _write_bins(stem + '_part', pc, pi)
         if off:
             # an offset body is measured against the mesh it was offset from:
             # the distance should read the offset everywhere
@@ -4261,10 +4272,18 @@ def remesh_part(app, src_body, o, progress=None):
         rep['measured'] = run_engine_cancellable(REMESH_ENGINE, {
             'mode': 'measure', 'v': vpath, 'f': fpath, 'part_v': pv, 'part_f': pf},
             progress)
-    except BaseException:
+    except BaseException as e:
         for f in reversed(made):
             try:
                 f.deleteMe()
+            except Exception:
+                pass
+        if not isinstance(e, Cancelled):
+            # keep the input of the last failure, to reproduce it offline
+            try:
+                import shutil
+                shutil.copyfile(vpath, os.path.join(work, 'last_failed_v.bin'))
+                shutil.copyfile(fpath, os.path.join(work, 'last_failed_f.bin'))
             except Exception:
                 pass
         raise
@@ -4324,6 +4343,8 @@ def format_remesh_report(rep):
             lines.append('  worst spot %.3f mm at (%.1f, %.1f, %.1f) mm, %d points'
                          % (sp['dev_mm'], sp['at_mm'][0], sp['at_mm'][1], sp['at_mm'][2],
                             sp['points']))
+    for w in rep.get('warnings', []):
+        lines += ['', 'WARNING  ' + w]
     lines += ['', 'elapsed %.1f s   MeshToPart %s' % (rep['secs'], rep['version'])]
     return '\n'.join(lines)
 

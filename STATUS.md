@@ -1,6 +1,7 @@
 # MeshToPart status
 
-Updated 2026-12-22. Installed add-in = main (organic-local-refine merged).
+Updated 2026-12-24. Installed add-in = main + multi-shell / thin-vessel fix
+(branch fix/multi-shell-thin-vessels).
 
 ## Where it stands
 - Organic Form refines the cage locally. Where the fit stays more than
@@ -18,6 +19,10 @@ Updated 2026-12-22. Installed add-in = main (organic-local-refine merged).
     refinement round ran.
 
 ## Pending
+- [x] Arteries (3 shells, 0.3-0.5 mm necks): necks thickened, continuous,
+      works live in Fusion.
+- [ ] Option (user idea): a "Vessel" method from centerlines + swept tubes,
+      if vessels become frequent. Not started.
 - [ ] Thin walls still leave a residual max of about 1.2 mm at two spots on the
       hemipelvis, near (69,-119,1393) and (62,-158,1398). That is a refined
       round that was not kept, or the 300 s limit.
