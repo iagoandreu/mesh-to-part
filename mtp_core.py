@@ -122,7 +122,7 @@ def has_instant():
         try:
             r = subprocess.run(exe + ['-c', 'import pynanoinstantmeshes'],
                                capture_output=True, timeout=90,
-                               creationflags=NO_WINDOW) if exe else None
+                               creationflags=NO_WINDOW, env=EXT_ENV) if exe else None
             _INSTANT_OK = bool(r is not None and r.returncode == 0)
         except Exception:
             _INSTANT_OK = False
@@ -141,7 +141,7 @@ def has_modules(names):
         try:
             r = subprocess.run(exe + ['-c', 'import ' + ', '.join(names)],
                                capture_output=True, timeout=90,
-                               creationflags=NO_WINDOW) if exe else None
+                               creationflags=NO_WINDOW, env=EXT_ENV) if exe else None
             _MODULES_OK[key] = bool(r is not None and r.returncode == 0)
         except Exception:
             _MODULES_OK[key] = False
@@ -163,7 +163,7 @@ def has_gmsh():
         else:
             try:
                 r = subprocess.run(exe + ['-c', 'import gmsh'], capture_output=True,
-                                   timeout=90, creationflags=NO_WINDOW)
+                                   timeout=90, creationflags=NO_WINDOW, env=EXT_ENV)
                 _GMSH_OK = (r.returncode == 0)
             except Exception:
                 _GMSH_OK = False
@@ -3539,6 +3539,10 @@ def dev_fire_primitive(app, job):
 
 
 NO_WINDOW = 0x08000000 if os.name == 'nt' else 0   # or a console flashes per call
+# Fusion's embedded Python sets PYTHONHOME/PYTHONPATH; an external interpreter
+# inheriting them dies at startup (macOS), so launch it without them.
+EXT_ENV = {k: v for k, v in os.environ.items()
+           if not (k.startswith('PYTHON') or k == '__PYVENV_LAUNCHER__')}
 
 PYTHON_CANDIDATES = [
     os.path.expandvars(r'%LOCALAPPDATA%\Programs\Python\Python312\python.exe'),
@@ -3566,7 +3570,7 @@ def find_python():
             cmd = ([exe] + (args or []) +
                    ['-c', 'import numpy, scipy, trimesh'])
             r = subprocess.run(cmd, capture_output=True, timeout=60,
-                               creationflags=NO_WINDOW)
+                               creationflags=NO_WINDOW, env=EXT_ENV)
             return r.returncode == 0
         except Exception:
             return False
@@ -3619,7 +3623,7 @@ def dev_subprocess_test(app, job):
                             'print(numpy.__version__, scipy.__version__,'
                             ' trimesh.__version__, sys.version.split()[0])'],
                            capture_output=True, text=True, timeout=120,
-                           creationflags=NO_WINDOW)
+                           creationflags=NO_WINDOW, env=EXT_ENV)
         out['returncode'] = r.returncode
         out['stdout'] = r.stdout.strip()
         out['stderr'] = r.stderr.strip()[:500]
@@ -3681,7 +3685,7 @@ def run_engine(coords, idx, params, timeout=1800):
             'MESHTOPART_PYTHON environment variable, or put the full path to the '
             'interpreter in python_path.txt next to the add-in.')
     r = subprocess.run(exe + [ORGANIC_ENGINE, jp, op], capture_output=True,
-                       text=True, timeout=timeout, creationflags=NO_WINDOW)
+                       text=True, timeout=timeout, creationflags=NO_WINDOW, env=EXT_ENV)
     if not os.path.exists(op):
         raise RuntimeError('fitting engine produced nothing (rc=%s)\n%s\n%s'
                            % (r.returncode, r.stdout[-800:], r.stderr[-800:]))
@@ -3811,7 +3815,7 @@ def run_wrap(coords, idx, params, timeout=3600):
             'MESHTOPART_PYTHON, or put the interpreter path in python_path.txt '
             'next to the add-in.')
     r = subprocess.run(exe + [WRAP_ENGINE, jp, op], capture_output=True,
-                       text=True, timeout=timeout, creationflags=NO_WINDOW)
+                       text=True, timeout=timeout, creationflags=NO_WINDOW, env=EXT_ENV)
     if not os.path.exists(op):
         raise RuntimeError('wrap engine produced nothing (rc=%s)\n%s\n%s'
                            % (r.returncode, r.stdout[-800:], r.stderr[-800:]))
@@ -4122,7 +4126,7 @@ def run_engine_cancellable(script, job, progress, timeout=900):
     shown = None
     with open(ep, 'w') as err:
         proc = subprocess.Popen(exe + [script, jp, op], stdout=subprocess.DEVNULL,
-                                stderr=err, creationflags=NO_WINDOW)
+                                stderr=err, creationflags=NO_WINDOW, env=EXT_ENV)
         try:
             while proc.poll() is None:
                 adsk.doEvents()
